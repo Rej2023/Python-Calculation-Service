@@ -10,14 +10,12 @@ load_dotenv(dotenv_path=BASE_DIR / ".env")
 # CLIENT_DB_OVERRIDE_<CLIENTCODE>. Overrides .env when present; servers don't have it.
 load_dotenv(dotenv_path=BASE_DIR / ".env.local", override=True)
 
-import pyodbc
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Header
 from app.models import (CalculationRequest, CalculationResponse, SyncCalculationRequest,
                         SyncCalculationResponse, CalculationIssue)
 from app.database import (get_connection_string_from_master, get_sheet_data, get_metric_dependency_edges,
                           save_calculated_amounts, log_calculation, log_calculation_complete,
-                          get_staging_data, save_staging_amounts)
-import datetime
+                          get_staging_data, save_staging_amounts, is_transient_db_error, utc_now)
 from concurrent.futures import ThreadPoolExecutor
 from app.calculator import calculate_all
 from app.callback import send_callback
@@ -64,25 +62,14 @@ def require_api_key(x_api_key: str | None) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-# SQLSTATEs that mean "try again later": deadlock, timeouts, lost/failed connection.
-TRANSIENT_SQLSTATES = {"40001", "HYT00", "HYT01", "08S01", "08001", "08004", "08007"}
-
-
 def classify_error(error: BaseException) -> str:
     """
     "transient" if a retry could succeed (DB connection drop, timeout,
     deadlock), else "permanent" (circular formula, missing data, bad input) —
     the worker retries only transient failures. Walks the exception chain,
-    since database.py wraps pyodbc errors with `raise ... from e`.
+    since database.py wraps database errors with `raise ... from e`.
     """
-    current: BaseException | None = error
-    while current is not None:
-        if isinstance(current, (pyodbc.OperationalError, pyodbc.InterfaceError, TimeoutError, ConnectionError)):
-            return "transient"
-        if isinstance(current, pyodbc.Error) and current.args and str(current.args[0]) in TRANSIENT_SQLSTATES:
-            return "transient"
-        current = current.__cause__ or current.__context__
-    return "permanent"
+    return "transient" if is_transient_db_error(error) else "permanent"
 
 
 @app.post("/calculate/sync", response_model=SyncCalculationResponse)
@@ -95,7 +82,7 @@ def calculate_sync(
     calculation and returns the outcome in the response — no callback, so a
     lost callback can never silently skip the next step.
 
-    Plain `def` on purpose: pyodbc is blocking, so FastAPI runs this in its
+    Plain `def` on purpose: psycopg is used in blocking mode, so FastAPI runs this in its
     threadpool instead of stalling the event loop for other requests.
 
     Always HTTP 200 once authenticated; success/errorKind in the body tell the
@@ -112,7 +99,7 @@ def calculate_sync(
 
     master_conn_str = os.getenv("MASTER_DB_CONNECTION")
     log_id = None
-    started_at_utc = datetime.datetime.utcnow()
+    started_at_utc = utc_now()
 
     def finish_log(status: str, message: str, rows_processed: int | None = None) -> None:
         # Off the critical path — the response doesn't wait for the master DB.
@@ -197,7 +184,7 @@ def calculate_sync(
                 logger.warning(f"{tag} [{issue['level']}] {issue['message']}")
 
         finish_log('SUCCESS', response.message, len(updates))
-        logger.info(f"{tag} Done in {(datetime.datetime.utcnow() - started_at_utc).total_seconds() * 1000:.0f} ms.")
+        logger.info(f"{tag} Done in {(utc_now() - started_at_utc).total_seconds() * 1000:.0f} ms.")
         return response
 
     except Exception as e:

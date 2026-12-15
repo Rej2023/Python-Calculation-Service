@@ -1,14 +1,15 @@
 """
 Client-DB access for the version copy/delete calculation (VersionJobSheetStaging).
 
-Separate from app/database.py on purpose — nothing here is shared with, or changes,
-the live-sheet or metric-change code paths. pyodbc errors are deliberately NOT wrapped,
+Separate from the live-sheet and metric-change code paths in app/database.py — it only
+shares the connection and amount helpers. Database errors are deliberately NOT wrapped,
 so the endpoint can tell a transient DB failure (retry) from a permanent one.
+
+Names keep their SQL Server spelling and are double-quoted (see app/database.py).
 """
 import logging
-from decimal import Decimal
 
-import pyodbc
+from app.database import _connect, _fetch_dicts, to_sql_amount
 
 logger = logging.getLogger(__name__)
 
@@ -20,34 +21,29 @@ def get_version_staging_rows(conn_str: str, job_id: int, scope_id: int) -> list[
     rows only (ProductId/ProjectId NULL): product/project children are summed into the
     aggregate row before staging, and calculation must never read a child row.
     """
-    conn = pyodbc.connect(conn_str)
-    try:
-        cursor = conn.cursor()
+    with _connect(conn_str) as conn, conn.cursor() as cursor:
         cursor.execute("""
             SELECT
-                s.Id,
-                s.MetricId,
-                s.TimeId,
-                s.Amount,
-                s.Formula,
-                s.Type,
-                m.Code AS MetricCode,
-                m.Name AS MetricName,
-                m.TimeBehavior,
-                m.TotalMethod
-            FROM VersionJobSheetStaging s
-            INNER JOIN Metrics m ON s.MetricId = m.Id
-            WHERE s.JobId = ?
-              AND s.ScopeId = ?
-              AND s.ProductId IS NULL
-              AND s.ProjectId IS NULL
-        """, job_id, scope_id)
-        columns = [column[0] for column in cursor.description]
-        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-        logger.info(f"[version job {job_id} scope {scope_id}] Staging rows fetched: {len(rows)}")
-        return rows
-    finally:
-        conn.close()
+                s."Id"           AS "Id",
+                s."MetricId"     AS "MetricId",
+                s."TimeId"       AS "TimeId",
+                s."Amount"       AS "Amount",
+                s."Formula"      AS "Formula",
+                s."Type"         AS "Type",
+                m."Code"::text   AS "MetricCode",
+                m."Name"::text   AS "MetricName",
+                m."TimeBehavior" AS "TimeBehavior",
+                m."TotalMethod"  AS "TotalMethod"
+            FROM "VersionJobSheetStaging" s
+            INNER JOIN "Metrics" m ON s."MetricId" = m."Id"
+            WHERE s."JobId" = %s
+              AND s."ScopeId" = %s
+              AND s."ProductId" IS NULL
+              AND s."ProjectId" IS NULL
+        """, (job_id, scope_id))
+        rows = _fetch_dicts(cursor)
+    logger.info(f"[version job {job_id} scope {scope_id}] Staging rows fetched: {len(rows)}")
+    return rows
 
 
 def save_version_staging_amounts(conn_str: str, job_id: int, scope_id: int,
@@ -64,63 +60,49 @@ def save_version_staging_amounts(conn_str: str, job_id: int, scope_id: int,
 
     Returns the number of metrics that ended up with a total.
     """
-    conn = pyodbc.connect(conn_str)
-    try:
-        conn.autocommit = False
+    with _connect(conn_str) as conn:
+        with conn.cursor() as cursor:
+            # Idempotent re-run: forget any totals a previous attempt wrote for this scope.
+            cursor.execute(
+                'UPDATE "VersionJobSheetStaging" SET "TotalAmount" = NULL WHERE "JobId" = %s AND "ScopeId" = %s',
+                (job_id, scope_id))
 
-        # Idempotent re-run: forget any totals a previous attempt wrote for this scope.
-        clear = conn.cursor()
-        clear.execute(
-            "UPDATE VersionJobSheetStaging SET TotalAmount = NULL WHERE JobId = ? AND ScopeId = ?",
-            job_id, scope_id)
+            if updates:
+                cursor.executemany(
+                    'UPDATE "VersionJobSheetStaging" SET "Amount" = %s '
+                    'WHERE "Id" = %s AND "JobId" = %s AND "ScopeId" = %s',
+                    [(to_sql_amount(item["amount"]), int(item["id"]), job_id, scope_id)
+                     for item in updates]
+                )
 
-        if updates:
-            amounts = conn.cursor()
-            amounts.fast_executemany = True
-            amounts.setinputsizes([(pyodbc.SQL_DECIMAL, 38, 10), pyodbc.SQL_INTEGER,
-                                   pyodbc.SQL_INTEGER, pyodbc.SQL_INTEGER])
-            amounts.executemany(
-                "UPDATE VersionJobSheetStaging SET Amount = ? WHERE Id = ? AND JobId = ? AND ScopeId = ?",
-                [(Decimal(str(item["amount"])) if item["amount"] is not None else None,
-                  item["id"], job_id, scope_id) for item in updates]
-            )
+            if total_updates:
+                cursor.executemany(
+                    """
+                    UPDATE "VersionJobSheetStaging" t
+                    SET "TotalAmount" = %s
+                    WHERE t."JobId" = %s AND t."ScopeId" = %s AND t."MetricId" = %s
+                      AND t."ProductId" IS NULL AND t."ProjectId" IS NULL
+                      AND t."TimeId" = (
+                          SELECT CASE WHEN SUM(CASE WHEN x."TimeId" = 1 THEN 1 ELSE 0 END) > 0
+                                      THEN 1 ELSE MIN(x."TimeId") END
+                          FROM "VersionJobSheetStaging" x
+                          WHERE x."JobId" = t."JobId" AND x."ScopeId" = t."ScopeId"
+                            AND x."MetricId" = t."MetricId"
+                            AND x."ProductId" IS NULL AND x."ProjectId" IS NULL)
+                    """,
+                    [(to_sql_amount(item["total_amount"]), job_id, scope_id, int(item["metric_id"]))
+                     for item in total_updates]
+                )
 
-        if total_updates:
-            totals = conn.cursor()
-            totals.executemany(
-                """
-                UPDATE t
-                SET t.TotalAmount = ?
-                FROM VersionJobSheetStaging t
-                WHERE t.JobId = ? AND t.ScopeId = ? AND t.MetricId = ?
-                  AND t.ProductId IS NULL AND t.ProjectId IS NULL
-                  AND t.TimeId = (
-                      SELECT CASE WHEN SUM(CASE WHEN x.TimeId = 1 THEN 1 ELSE 0 END) > 0
-                                  THEN 1 ELSE MIN(x.TimeId) END
-                      FROM VersionJobSheetStaging x
-                      WHERE x.JobId = t.JobId AND x.ScopeId = t.ScopeId AND x.MetricId = t.MetricId
-                        AND x.ProductId IS NULL AND x.ProjectId IS NULL)
-                """,
-                [(Decimal(str(item["total_amount"])) if item["total_amount"] is not None else None,
-                  job_id, scope_id, item["metric_id"]) for item in total_updates]
-            )
-
-        check = conn.cursor()
-        check.execute("""
-            SELECT COUNT(*) FROM (
-                SELECT MetricId
-                FROM VersionJobSheetStaging
-                WHERE JobId = ? AND ScopeId = ? AND ProductId IS NULL AND ProjectId IS NULL
-                GROUP BY MetricId
-                HAVING SUM(CASE WHEN TotalAmount IS NOT NULL THEN 1 ELSE 0 END) = 1
-            ) q
-        """, job_id, scope_id)
-        metrics_with_total = int(check.fetchone()[0])
-
-        conn.commit()
-        return metrics_with_total
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+            cursor.execute("""
+                SELECT COUNT(*) FROM (
+                    SELECT "MetricId"
+                    FROM "VersionJobSheetStaging"
+                    WHERE "JobId" = %s AND "ScopeId" = %s AND "ProductId" IS NULL AND "ProjectId" IS NULL
+                    GROUP BY "MetricId"
+                    HAVING SUM(CASE WHEN "TotalAmount" IS NOT NULL THEN 1 ELSE 0 END) = 1
+                ) q
+            """, (job_id, scope_id))
+            metrics_with_total = int(cursor.fetchone()[0])
+        # Leaving the `with conn` block commits, or rolls back on any error.
+    return metrics_with_total

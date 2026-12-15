@@ -8,26 +8,21 @@ and its own endpoint. Registered with two lines in main.py; nothing existing is 
 Reused unchanged (read-only): calculate_all (pure arithmetic), the client connection
 lookup, the dependency-edge read and the master CalculationLogs writer.
 """
-import datetime
 import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import pyodbc
 from fastapi import APIRouter, Header, HTTPException
 
 from app.calculator import calculate_all
 from app.database import (get_connection_string_from_master, get_metric_dependency_edges,
-                          log_calculation_complete)
+                          log_calculation_complete, is_transient_db_error, utc_now)
 from app.version_database import get_version_staging_rows, save_version_staging_amounts
 from app.version_models import VersionSyncIssue, VersionSyncRequest, VersionSyncResponse
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# SQLSTATEs that mean "try again later": deadlock, timeouts, lost/failed connection.
-_TRANSIENT_SQLSTATES = {"40001", "HYT00", "HYT01", "08S01", "08001", "08004", "08007"}
 
 # Master-DB log writes the caller shouldn't wait for (same idea as main.py's, kept separate).
 _log_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="version-calc-log")
@@ -44,14 +39,7 @@ def _require_api_key(x_api_key: str | None) -> None:
 def _classify_error(error: BaseException) -> str:
     """"transient" if a retry could succeed (DB connection drop, timeout, deadlock),
     else "permanent" (circular formula, missing data, bad input). Walks the exception chain."""
-    current: BaseException | None = error
-    while current is not None:
-        if isinstance(current, (pyodbc.OperationalError, pyodbc.InterfaceError, TimeoutError, ConnectionError)):
-            return "transient"
-        if isinstance(current, pyodbc.Error) and current.args and str(current.args[0]) in _TRANSIENT_SQLSTATES:
-            return "transient"
-        current = current.__cause__ or current.__context__
-    return "permanent"
+    return "transient" if is_transient_db_error(error) else "permanent"
 
 
 def _log_in_background(tag: str, fn, *args, **kwargs) -> None:
@@ -73,7 +61,7 @@ def calculate_version_sync(
     Runs the whole calculation and returns the outcome in the response — no callback,
     so a lost callback can never silently skip the next step.
 
-    Plain `def` on purpose: pyodbc is blocking, so FastAPI runs this in its threadpool
+    Plain `def` on purpose: psycopg is used in blocking mode, so FastAPI runs this in its threadpool
     instead of stalling the event loop for other requests.
 
     Always HTTP 200 once authenticated; success / errorKind in the body tell the worker
@@ -86,7 +74,7 @@ def calculate_version_sync(
     response = VersionSyncResponse(success=False, message="", jobId=request.jobId, scopeId=request.scopeId)
 
     master_conn_str = os.getenv("MASTER_DB_CONNECTION")
-    started_at_utc = datetime.datetime.utcnow()
+    started_at_utc = utc_now()
     started = time.perf_counter()
 
     def elapsed_ms() -> int:

@@ -1,2 +1,31 @@
-﻿# Local-only settings (CLIENT_DB_OVERRIDE_*, etc.) — never commit
+# ─── Python calculation service – files that must not be committed ───
+
+# Local-only settings (CLIENT_DB_OVERRIDE_*, etc.)
+# Note: .env IS committed on purpose – it is deployed to the server.
 .env.local
+
+# Virtual environment (recreate on each machine: python -m venv venv,
+# then venv\Scripts\python.exe -m pip install -r requirements.txt)
+venv/
+.venv/
+env/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime logs (the logs folder itself is kept via logs/.gitkeep)
+logs/*
+!logs/.gitkeep
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.vs/
+Thumbs.db
+desktop.ini
+.DS_Store
