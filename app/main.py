@@ -14,10 +14,11 @@ from fastapi import FastAPI, BackgroundTasks, HTTPException, Header
 from app.models import (CalculationRequest, CalculationResponse, SyncCalculationRequest,
                         SyncCalculationResponse, CalculationIssue)
 from app.database import (get_connection_string_from_master, get_sheet_data, get_metric_dependency_edges,
+                          get_period_order,
                           save_calculated_amounts, log_calculation, log_calculation_complete,
                           get_staging_data, save_staging_amounts, is_transient_db_error, utc_now)
 from concurrent.futures import ThreadPoolExecutor
-from app.calculator import calculate_all
+from app.calculator import calculate_all, uses_lags
 from app.callback import send_callback
 
 app = FastAPI(title="Calculation Service")
@@ -158,12 +159,15 @@ def calculate_sync(
         # The job's NEW dependency edges (live MetricDependencies still has
         # the old ones); live mode reads them from the DB as /calculate does.
         if request.dependencyEdges is not None:
-            dependency_edges = [(edge[0], edge[1]) for edge in request.dependencyEdges if len(edge) == 2]
+            dependency_edges = [(edge[0], edge[1], int(edge[2]) if len(edge) == 3 else 0)
+                                for edge in request.dependencyEdges if len(edge) in (2, 3)]
         else:
             dependency_edges = get_metric_dependency_edges(conn_str)
 
+        period_order = get_period_order(conn_str, request.timePeriodId) if uses_lags(rows) else None
+
         logger.info(f"{tag} Calculating {len(rows)} rows...")
-        updates, total_updates, issues = calculate_all(rows, dependency_edges)
+        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order)
 
         if is_job:
             save_staging_amounts(conn_str, request.jobId, request.scopeId, updates, total_updates)
@@ -260,8 +264,10 @@ async def run_calculation(request: CalculationRequest):
 
         dependency_edges = get_metric_dependency_edges(conn_str)
 
+        period_order = get_period_order(conn_str, request.timePeriodId) if uses_lags(rows) else None
+
         logger.info(f"[{request.clientCode}] Calculating {len(rows)} rows...")
-        updates, total_updates, issues = calculate_all(rows, dependency_edges)
+        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order)
 
         logger.info(f"[{request.clientCode}] Saving {len(updates)} calculated rows...")
         save_calculated_amounts(conn_str, updates, total_updates,

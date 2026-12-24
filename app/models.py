@@ -40,7 +40,8 @@ class SyncCalculationRequest(BaseModel):
     job's scope only — live SheetData is never touched. The worker sends the
     job's NEW structure, because the live Metrics/MetricDependencies tables
     still hold the old one until the job commits:
-      - dependencyEdges: [[depends_on_code, metric_code], ...]
+      - dependencyEdges: [[depends_on_code, metric_code, period_offset], ...]
+                         (period_offset "0" = this period, "-1" = last period; may be left out)
       - timeBehaviors:   {metric_id: time_behavior}
     Formulas come from the staging rows themselves (the worker writes the new
     formula onto them).

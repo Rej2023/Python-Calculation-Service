@@ -2,11 +2,13 @@ import networkx as nx
 from asteval import Interpreter
 import re
 
+from app.lag import current_period_part, has_lag_syntax, reads_earlier_period, replace_references
 
-def build_dependency_graph(rows: list[dict], edges: list[tuple[str, str]]) -> list[dict]:
+
+def build_dependency_graph(rows: list[dict], edges: list[tuple]) -> list[dict]:
     """
     Topological sort using networkx.
-    `edges` are (depends_on_code, metric_code) pairs already validated and
+    `edges` are (depends_on_code, metric_code[, period_offset]) already validated and
     persisted by MetricRepository (C#) at formula-save-time — no more
     regex-deriving them here on every calculation... in principle. In
     practice, a metric whose MetricDependency rows were never populated
@@ -25,6 +27,11 @@ def build_dependency_graph(rows: list[dict], edges: list[tuple[str, str]]) -> li
     ambiguity) makes the graph self-healing regardless of whether the DB
     table is complete — it only ever adds edges that are already true per
     the formula, so merging with the persisted ones is always safe.
+
+    Lagged reads (X[t-1], period_offset below 0) are left out of the graph:
+    the value comes from an earlier period that is already finished, so it
+    doesn't limit the order — and CLOSING = CLOSING[t-1] + MOVEMENT is not
+    a circular formula.
     """
     graph = nx.DiGraph()
 
@@ -36,7 +43,9 @@ def build_dependency_graph(rows: list[dict], edges: list[tuple[str, str]]) -> li
     # row set (e.g. filtered by product/project) — an edge pointing outside
     # it isn't a cycle, just not relevant here.
     codes = {row["MetricCode"] for row in rows}
-    for depends_on_code, metric_code in edges:
+    for depends_on_code, metric_code, *offset in edges:
+        if offset and offset[0] != 0:
+            continue
         if depends_on_code in codes and metric_code in codes:
             graph.add_edge(depends_on_code, metric_code)
 
@@ -48,7 +57,7 @@ def build_dependency_graph(rows: list[dict], edges: list[tuple[str, str]]) -> li
         if row["Type"] != 2 or not row.get("Formula"):
             continue
         metric_code = row["MetricCode"]
-        formula_upper = row["Formula"].upper()
+        formula_upper = current_period_part(row["Formula"]).upper()
         for other_code, pattern in code_patterns.items():
             if other_code != metric_code and pattern.search(formula_upper):
                 graph.add_edge(other_code, metric_code)
@@ -70,7 +79,8 @@ def build_dependency_graph(rows: list[dict], edges: list[tuple[str, str]]) -> li
 
 
 def resolve_formula(
-    formula: str, metric_values: dict[str, float], known_codes: set[str] = frozenset()
+    formula: str, metric_values: dict[str, float], known_codes: set[str] = frozenset(),
+    lag_value=None
 ) -> tuple[float, str | None]:
     """
     Replace MetricCode tokens with their values and evaluate safely.
@@ -95,14 +105,37 @@ def resolve_formula(
     wrong, but no error raised. Checking known_codes BEFORE is_number
     closes that gap: a recognized metric code that isn't computed yet is
     always a dependency-order problem, never a legitimate literal.
+
+    `lag_value(code, periods_back)` supplies X[t-n] and returns
+    (value, warning). Only needed for formulas that use a lag.
     """
+    warnings = []
+    lag_values = {}
+    if has_lag_syntax(formula):
+        def use_lag(code: str, periods_back: int) -> str:
+            if lag_value is None:
+                raise ValueError(f"No earlier periods available for '{code}[t-{periods_back}]'")
+            value, warning = lag_value(code, periods_back)
+            if warning and warning not in warnings:
+                warnings.append(warning)
+            # A named token, not the number itself: a value such as 201 would
+            # otherwise be read as the metric coded "201".
+            name = f"__LAG_{len(lag_values)}__"
+            lag_values[name] = value
+            return name
+        expression = replace_references(formula, use_lag)
+    else:
+        expression = formula
+
     # Tokenize
-    tokens = re.findall(r'[A-Za-z_][A-Za-z0-9_]*|[\d.]+|[+\-*/()%]', formula)
+    tokens = re.findall(r'[A-Za-z_][A-Za-z0-9_]*|[\d.]+|[+\-*/()%]', expression)
 
     resolved_tokens = []
     for token in tokens:
         token_key = token.upper()
-        if token_key in metric_values:
+        if token in lag_values:
+            resolved_tokens.append(str(lag_values[token]))
+        elif token_key in metric_values:
             # MetricCode → replace with numeric value. Compared uppercase since
             # Metrics.Code is always stored uppercase (MetricRepository forces
             # ToUpperInvariant on save), but formula text may reference it in
@@ -138,9 +171,10 @@ def resolve_formula(
         # problem (division/modulo by zero, overflow) — that's a data
         # condition (e.g. a zero denominator), not a broken formula, so
         # default to 0 instead of aborting the calculation.
-        return 0.0, f"Arithmetic error in '{formula}' ({aeval.error_msg}) — defaulted to 0"
+        warnings.append(f"Arithmetic error in '{formula}' ({aeval.error_msg}) — defaulted to 0")
+        return 0.0, "; ".join(warnings)
 
-    return float(result), None
+    return float(result), "; ".join(warnings) or None
 
 
 def is_number(token: str) -> bool:
@@ -152,7 +186,13 @@ def is_number(token: str) -> bool:
         return False
 
 
-def calculate_all(rows: list[dict], dependency_edges: list[tuple[str, str]]) -> tuple[list, list, list]:
+def uses_lags(rows: list[dict]) -> bool:
+    """True when any formula on the sheet reads an earlier period."""
+    return any(row["Type"] == 2 and reads_earlier_period(row.get("Formula")) for row in rows)
+
+
+def calculate_all(rows: list[dict], dependency_edges: list[tuple],
+                  period_order: list[int] | None = None) -> tuple[list, list, list]:
     """
     Calculate per TimeId. `rows` is already scoped to one TimePeriod by the
     caller's DB query, so TimeId here just means "which period slot" — it can
@@ -163,6 +203,11 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple[str, str]]) -> 
     every period — only the values differ — so the topological order is
     built ONCE from `dependency_edges` and reused for every period, instead
     of rebuilding it per period.
+
+    `period_order` is every TimeId of the year in the order it runs (see
+    lag.build_period_order). Needed when a formula reads an earlier period;
+    without it the periods run in TimeId order. A lag before the first period,
+    or onto a blank cell, reads 0 and is reported as a warning.
 
     A cell that fails to calculate (missing driver value, etc.) no longer
     aborts the whole request: it's defaulted to 0, recorded in `errors`, and
@@ -189,12 +234,37 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple[str, str]]) -> 
     metric_period_results = defaultdict(list)
     issues = []
 
-    for time_id, period_rows in sorted(periods.items()):
+    # Every position of the year, including periods the sheet has no rows for,
+    # so "one back" always means one period and never "the previous row found".
+    order = list(period_order or [])
+    order += sorted(time_id for time_id in periods if time_id not in order)
+    position_of = {time_id: position for position, time_id in enumerate(order)}
+    values_by_position = {}   # position -> {METRIC CODE: value}
+    lag_metric_ids = {row["MetricId"] for row in rows
+                      if row["Type"] == 2 and reads_earlier_period(row.get("Formula"))}
+
+    for time_id in order:
+        if time_id not in periods:
+            continue
+        period_rows = periods[time_id]
+        position = position_of[time_id]
         code_to_row = {row["MetricCode"]: row for row in period_rows}
         sorted_rows = [code_to_row[code] for code in sorted_codes if code in code_to_row]
 
         # Build values map for this period
         metric_values = {}
+        values_by_position[position] = metric_values
+
+        def lag_value(code, periods_back, position=position):
+            if code.upper() not in known_codes:
+                raise ValueError(f"Unknown metric '{code}' in '{code}[t-{periods_back}]'")
+            if position - periods_back < 0:
+                return 0, f"'{code}[t-{periods_back}]' reads before the first period — used 0"
+            value = values_by_position.get(position - periods_back, {}).get(code.upper())
+            if value is None:
+                return 0, f"'{code}[t-{periods_back}]' has no value for that period — used 0"
+            return value, None
+
         for row in sorted_rows:
             if row["Type"] == 1:
                 metric_values[row["MetricCode"]] = row["Amount"]
@@ -208,7 +278,7 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple[str, str]]) -> 
         for row in sorted_rows:
             if row["Type"] == 2 and row["Formula"]:
                 try:
-                    result, warning = resolve_formula(row["Formula"], metric_values, known_codes)
+                    result, warning = resolve_formula(row["Formula"], metric_values, known_codes, lag_value)
                     if warning:
                         issues.append({
                             "time_id": time_id,
@@ -246,6 +316,10 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple[str, str]]) -> 
     # Calculate TotalAmount per metric
     total_updates = []
     for metric_id, period_list in metric_period_results.items():
+        # Metrics with a lag are totalled in the year's own order, so a closing
+        # balance ends on the real last period. All others keep TimeId order.
+        if metric_id not in lag_metric_ids:
+            period_list = sorted(period_list, key=lambda p: p["time_id"])
         time_behavior = period_list[0]["time_behavior"]
         amounts = [p["amount"] for p in period_list]
         non_zero = [a for a in amounts if a != 0]

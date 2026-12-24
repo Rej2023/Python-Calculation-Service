@@ -7,6 +7,8 @@ import logging
 import threading
 import time
 
+from app.lag import build_period_order
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -387,21 +389,39 @@ def get_sheet_data(conn_str: str, entity_id: int, version_id: int,
         raise Exception(f"Client DB fetch error: {str(e)}") from e
 
 
-def get_metric_dependency_edges(conn_str: str) -> list[tuple[str, str]]:
+def get_period_order(conn_str: str, time_period_id: int) -> list[int]:
     """
-    Fetch persisted formula-dependency edges as (depends_on_code, metric_code)
-    pairs — the same MetricDependencies table MetricRepository (C#) maintains
-    and cycle-checks at formula-save-time.
+    TimeIds of the year in the order they run, for this time-period template
+    (financial years start mid-calendar, a 13-period year has an extra period).
+    Lets database errors propagate unwrapped so callers can classify them.
+    """
+    with _connect(conn_str) as conn, conn.cursor() as cursor:
+        cursor.execute('SELECT "Id" FROM "Times" ORDER BY "Id"')
+        time_ids = [row[0] for row in cursor.fetchall()]
+        cursor.execute(
+            'SELECT "Template", "StartTimeId", "ExtraPeriodQuarter" FROM "TimePeriods" WHERE "Id" = %s',
+            (time_period_id,))
+        template = cursor.fetchone()
+    return build_period_order(time_ids, *(template or (None, None, None)))
+
+
+def get_metric_dependency_edges(conn_str: str) -> list[tuple[str, str, int]]:
+    """
+    Fetch persisted formula-dependency edges as (depends_on_code, metric_code,
+    period_offset) — offset 0 = this period, -1 = last period. The same
+    MetricDependencies table MetricRepository (C#) maintains and cycle-checks at
+    formula-save-time.
     """
     try:
         with _connect(conn_str) as conn, conn.cursor() as cursor:
             cursor.execute("""
-                SELECT dm."Code"::text AS "DependsOnCode", m."Code"::text AS "MetricCode"
+                SELECT dm."Code"::text AS "DependsOnCode", m."Code"::text AS "MetricCode",
+                       md."PeriodOffset"
                 FROM "MetricDependencies" md
                 INNER JOIN "Metrics" m ON md."MetricId" = m."Id"
                 INNER JOIN "Metrics" dm ON md."DependsOnMetricId" = dm."Id"
             """)
-            edges = [(row[0], row[1]) for row in cursor.fetchall()]
+            edges = [(row[0], row[1], row[2]) for row in cursor.fetchall()]
         logger.info(f"Dependency edges fetched: {len(edges)}")
         return edges
 
