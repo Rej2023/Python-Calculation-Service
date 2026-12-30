@@ -43,6 +43,7 @@ class SyncCalculationRequest(BaseModel):
       - dependencyEdges: [[depends_on_code, metric_code, period_offset], ...]
                          (period_offset "0" = this period, "-1" = last period; may be left out)
       - timeBehaviors:   {metric_id: time_behavior}
+      - openingLines:    {metric_code: opening_driver_code} ("Opening balance from")
     Formulas come from the staging rows themselves (the worker writes the new
     formula onto them).
 
@@ -58,6 +59,7 @@ class SyncCalculationRequest(BaseModel):
     scopeId: Optional[int] = None
     dependencyEdges: Optional[list[list[str]]] = None
     timeBehaviors: Optional[dict[int, int]] = None
+    openingLines: Optional[dict[str, str]] = None
     userId: Optional[str] = None
 
 

@@ -1,7 +1,9 @@
 import networkx as nx
 from asteval import Interpreter
 import re
+from functools import partial
 
+from app.opening import OpeningValues
 from app.lag import current_period_part, has_lag_syntax, reads_earlier_period, replace_references
 
 
@@ -140,9 +142,8 @@ def resolve_formula(
             # Metrics.Code is always stored uppercase (MetricRepository forces
             # ToUpperInvariant on save), but formula text may reference it in
             # any case (e.g. driver codes typed as "d1").
-            value = metric_values[token_key]
-            if value is None:
-                raise ValueError(f"Metric '{token}' has no value (None). Cannot calculate.")
+            # A blank cell adds nothing, the same as the 0.00 the grid shows for it.
+            value = metric_values[token_key] or 0
             resolved_tokens.append(str(value))
         elif token_key in known_codes:
             raise ValueError(
@@ -192,7 +193,8 @@ def uses_lags(rows: list[dict]) -> bool:
 
 
 def calculate_all(rows: list[dict], dependency_edges: list[tuple],
-                  period_order: list[int] | None = None) -> tuple[list, list, list]:
+                  period_order: list[int] | None = None,
+                  opening: OpeningValues | None = None) -> tuple[list, list, list]:
     """
     Calculate per TimeId. `rows` is already scoped to one TimePeriod by the
     caller's DB query, so TimeId here just means "which period slot" — it can
@@ -206,8 +208,9 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
 
     `period_order` is every TimeId of the year in the order it runs (see
     lag.build_period_order). Needed when a formula reads an earlier period;
-    without it the periods run in TimeId order. A lag before the first period,
-    or onto a blank cell, reads 0 and is reported as a warning.
+    without it the periods run in TimeId order. A lag onto a blank cell reads 0 and is
+    reported as a warning. A lag before the first period asks `opening` (previous year,
+    then the opening balance line); without an answer it is 0 with a warning too.
 
     A cell that fails to calculate (missing driver value, etc.) no longer
     aborts the whole request: it's defaulted to 0, recorded in `errors`, and
@@ -229,6 +232,7 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
     any_period_rows = next(iter(periods.values()))
     sorted_codes = [row["MetricCode"] for row in build_dependency_graph(any_period_rows, dependency_edges)]
     known_codes = {code.upper() for code in sorted_codes}
+    formulas = {row["MetricCode"].upper(): row.get("Formula") for row in any_period_rows if row["Type"] == 2}
 
     all_updates = []
     metric_period_results = defaultdict(list)
@@ -255,11 +259,16 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
         metric_values = {}
         values_by_position[position] = metric_values
 
-        def lag_value(code, periods_back, position=position):
+        def lag_value(code, periods_back, metric, position=position):
             if code.upper() not in known_codes:
                 raise ValueError(f"Unknown metric '{code}' in '{code}[t-{periods_back}]'")
             if position - periods_back < 0:
-                return 0, f"'{code}[t-{periods_back}]' reads before the first period — used 0"
+                value = opening.value(metric, code, periods_back - position, formulas,
+                                      values_by_position.get(0, {})) if opening else None
+                if value is not None:
+                    return value, None
+                return 0, (f"'{code}[t-{periods_back}]' reads before the first period and there is no "
+                           f"previous year or opening balance — used 0")
             value = values_by_position.get(position - periods_back, {}).get(code.upper())
             if value is None:
                 return 0, f"'{code}[t-{periods_back}]' has no value for that period — used 0"
@@ -267,7 +276,7 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
 
         for row in sorted_rows:
             if row["Type"] == 1:
-                metric_values[row["MetricCode"]] = row["Amount"]
+                metric_values[row["MetricCode"].upper()] = row["Amount"]
                 metric_period_results[row["MetricId"]].append({
                     "time_id": time_id,
                     "amount": row["Amount"] if row["Amount"] else 0,
@@ -278,7 +287,8 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
         for row in sorted_rows:
             if row["Type"] == 2 and row["Formula"]:
                 try:
-                    result, warning = resolve_formula(row["Formula"], metric_values, known_codes, lag_value)
+                    result, warning = resolve_formula(
+                        row["Formula"], metric_values, known_codes, partial(lag_value, metric=row["MetricCode"]))
                     if warning:
                         issues.append({
                             "time_id": time_id,
@@ -300,7 +310,7 @@ def calculate_all(rows: list[dict], dependency_edges: list[tuple],
                         "level": "error"
                     })
 
-                metric_values[row["MetricCode"]] = result
+                metric_values[row["MetricCode"].upper()] = result
                 all_updates.append({
                     "id": row["Id"],
                     "amount": result,

@@ -8,6 +8,7 @@ import threading
 import time
 
 from app.lag import build_period_order
+from app.opening import OpeningValues, is_actual_version
 
 logging.basicConfig(
     level=logging.INFO,
@@ -403,6 +404,49 @@ def get_period_order(conn_str: str, time_period_id: int) -> list[int]:
             (time_period_id,))
         template = cursor.fetchone()
     return build_period_order(time_ids, *(template or (None, None, None)))
+
+
+def get_opening_values(conn_str: str, entity_id: int, version_id: int, year_id: int, time_period_id: int,
+                       period_order: list[int], job_id: int | None = None,
+                       opening_lines: dict[str, str] | None = None) -> OpeningValues:
+    """
+    What the sheet's lags can read before its first period: last year's amounts of the same
+    entity and version, and which "Opening balance from" line each metric has.
+
+    Metric change jobs pass job_id, so last year's amounts come from the job's own staging
+    where it recalculated them, and opening_lines, because live Metrics still has the old
+    setting. "Last year" is the year whose code is one less (2026 -> 2025), as on the
+    dashboard. Lets database errors propagate unwrapped so callers can classify them.
+    """
+    with _connect(conn_str) as conn, conn.cursor() as cursor:
+        cursor.execute('SELECT "Code"::text, "Name"::text FROM "Versions" WHERE "Id" = %s', (version_id,))
+        actual = is_actual_version(*(cursor.fetchone() or ()))
+
+        cursor.execute('SELECT "Code"::text FROM "Years" WHERE "Id" = %s', (year_id,))
+        row = cursor.fetchone()
+        year_code = row[0].strip() if row and row[0] else ""
+        last_year = {}
+        if year_code.isdigit():
+            cursor.execute("""
+                SELECT m."Code"::text, sd."TimeId",
+                       CASE WHEN s."Id" IS NULL THEN sd."Amount" ELSE s."Amount" END
+                FROM "SheetData" sd
+                INNER JOIN "Metrics" m ON sd."MetricId" = m."Id"
+                LEFT JOIN "SheetDataStaging" s ON s."SheetDataId" = sd."Id" AND s."JobId" = %s
+                WHERE sd."EntityId" = %s AND sd."VersionId" = %s AND sd."TimePeriodId" = %s
+                  AND sd."YearId" = (SELECT MIN("Id") FROM "Years" WHERE "Code"::text = %s AND NOT "IsDeleted")
+                  AND sd."ProductId" IS NULL AND sd."ProjectId" IS NULL
+            """, (job_id, entity_id, version_id, time_period_id, str(int(year_code) - 1)))
+            last_year = {(code, time_id): amount for code, time_id, amount in cursor.fetchall()}
+
+        if opening_lines is None:
+            cursor.execute("""
+                SELECT m."Code"::text, o."Code"::text
+                FROM "Metrics" m INNER JOIN "Metrics" o ON o."Id" = m."OpeningBalanceMetricId"
+            """)
+            opening_lines = dict(cursor.fetchall())
+
+    return OpeningValues(period_order, last_year, opening_lines, actual)
 
 
 def get_metric_dependency_edges(conn_str: str) -> list[tuple[str, str, int]]:

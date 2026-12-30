@@ -16,8 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter, Header, HTTPException
 
 from app.calculator import calculate_all, uses_lags
-from app.database import (get_connection_string_from_master, get_metric_dependency_edges, get_period_order,
-                          log_calculation_complete, is_transient_db_error, utc_now)
+from app.database import (get_connection_string_from_master, get_metric_dependency_edges, get_opening_values,
+                          get_period_order, log_calculation_complete, is_transient_db_error, utc_now)
 from app.version_database import get_version_staging_rows, save_version_staging_amounts
 from app.version_models import VersionSyncIssue, VersionSyncRequest, VersionSyncResponse
 
@@ -121,10 +121,14 @@ def calculate_version_sync(
         logger.info(f"{tag} Fetching dependency edges...")
         dependency_edges = get_metric_dependency_edges(conn_str)
 
-        period_order = get_period_order(conn_str, request.timePeriodId) if uses_lags(rows) else None
+        period_order = opening = None
+        if uses_lags(rows):
+            period_order = get_period_order(conn_str, request.timePeriodId)
+            opening = get_opening_values(conn_str, request.entityId, request.versionId, request.yearId,
+                                         request.timePeriodId, period_order)
 
         logger.info(f"{tag} Calculating {len(rows)} rows...")
-        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order)
+        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order, opening)
 
         logger.info(f"{tag} Saving {len(updates)} calculated rows and {len(total_updates)} totals to staging...")
         metrics_with_total = save_version_staging_amounts(

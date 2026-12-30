@@ -14,7 +14,7 @@ from fastapi import FastAPI, BackgroundTasks, HTTPException, Header
 from app.models import (CalculationRequest, CalculationResponse, SyncCalculationRequest,
                         SyncCalculationResponse, CalculationIssue)
 from app.database import (get_connection_string_from_master, get_sheet_data, get_metric_dependency_edges,
-                          get_period_order,
+                          get_opening_values, get_period_order,
                           save_calculated_amounts, log_calculation, log_calculation_complete,
                           get_staging_data, save_staging_amounts, is_transient_db_error, utc_now)
 from concurrent.futures import ThreadPoolExecutor
@@ -164,10 +164,14 @@ def calculate_sync(
         else:
             dependency_edges = get_metric_dependency_edges(conn_str)
 
-        period_order = get_period_order(conn_str, request.timePeriodId) if uses_lags(rows) else None
+        period_order = opening = None
+        if uses_lags(rows):
+            period_order = get_period_order(conn_str, request.timePeriodId)
+            opening = get_opening_values(conn_str, request.entityId, request.versionId, request.yearId,
+                                         request.timePeriodId, period_order, request.jobId, request.openingLines)
 
         logger.info(f"{tag} Calculating {len(rows)} rows...")
-        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order)
+        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order, opening)
 
         if is_job:
             save_staging_amounts(conn_str, request.jobId, request.scopeId, updates, total_updates)
@@ -264,10 +268,14 @@ async def run_calculation(request: CalculationRequest):
 
         dependency_edges = get_metric_dependency_edges(conn_str)
 
-        period_order = get_period_order(conn_str, request.timePeriodId) if uses_lags(rows) else None
+        period_order = opening = None
+        if uses_lags(rows):
+            period_order = get_period_order(conn_str, request.timePeriodId)
+            opening = get_opening_values(conn_str, request.entityId, request.versionId, request.yearId,
+                                         request.timePeriodId, period_order)
 
         logger.info(f"[{request.clientCode}] Calculating {len(rows)} rows...")
-        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order)
+        updates, total_updates, issues = calculate_all(rows, dependency_edges, period_order, opening)
 
         logger.info(f"[{request.clientCode}] Saving {len(updates)} calculated rows...")
         save_calculated_amounts(conn_str, updates, total_updates,

@@ -41,6 +41,12 @@ def reads_earlier_period(formula: str | None) -> bool:
     return bool(formula) and any(int(n or 0) > 0 for _, n in _REFERENCE.findall(formula))
 
 
+def reads_own_earlier_period(code: str, formula: str | None) -> bool:
+    """True for a running balance: the formula reads its own metric in an earlier period."""
+    return bool(formula) and any(int(n or 0) > 0 and read.upper() == code.upper()
+                                 for read, n in _REFERENCE.findall(formula))
+
+
 def current_period_part(formula: str) -> str:
     """The formula with lagged references replaced by 0, so only codes read for THIS
     period remain. Those alone decide the calculation order within a period."""
